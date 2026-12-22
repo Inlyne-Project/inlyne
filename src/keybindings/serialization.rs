@@ -6,7 +6,7 @@ use super::action::{Action, VertDirection, Zoom};
 use super::{Key, KeyCombo, ModifiedKey};
 
 use serde::{de, Deserialize, Deserializer};
-use winit::event::{ModifiersState, VirtualKeyCode as VirtKey};
+use winit::keyboard::ModifiersState;
 
 impl<'de> Deserialize<'de> for Action {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -86,46 +86,19 @@ impl<'de> Deserialize<'de> for ShortKey {
             Num(u32),
         }
 
-        let shifted_key = |virt_key| {
-            Ok(Self {
-                key: Key::Resolved(virt_key),
-                shift: true,
-            })
-        };
-
         match StringOrNum::deserialize(deserializer)? {
-            StringOrNum::Str(s) => match &*s {
-                "A" => shifted_key(VirtKey::A),
-                "B" => shifted_key(VirtKey::B),
-                "C" => shifted_key(VirtKey::C),
-                "D" => shifted_key(VirtKey::D),
-                "E" => shifted_key(VirtKey::E),
-                "F" => shifted_key(VirtKey::F),
-                "G" => shifted_key(VirtKey::G),
-                "H" => shifted_key(VirtKey::H),
-                "I" => shifted_key(VirtKey::I),
-                "J" => shifted_key(VirtKey::J),
-                "K" => shifted_key(VirtKey::K),
-                "L" => shifted_key(VirtKey::L),
-                "M" => shifted_key(VirtKey::M),
-                "N" => shifted_key(VirtKey::N),
-                "O" => shifted_key(VirtKey::O),
-                "P" => shifted_key(VirtKey::P),
-                "Q" => shifted_key(VirtKey::Q),
-                "R" => shifted_key(VirtKey::R),
-                "S" => shifted_key(VirtKey::S),
-                "T" => shifted_key(VirtKey::T),
-                "U" => shifted_key(VirtKey::U),
-                "V" => shifted_key(VirtKey::V),
-                "W" => shifted_key(VirtKey::W),
-                "X" => shifted_key(VirtKey::X),
-                "Y" => shifted_key(VirtKey::Y),
-                "Z" => shifted_key(VirtKey::Z),
-                other => match Key::from_str(other) {
-                    Ok(key) => Ok(Self { key, shift: false }),
-                    Err(err) => Err(de::Error::custom(err)),
-                },
-            },
+            StringOrNum::Str(s) => {
+                if let [c @ b'A'..=b'Z'] = s.as_bytes() {
+                    return Ok(Self {
+                        key: Key::Character(char::from(c.to_ascii_lowercase())),
+                        shift: true,
+                    });
+                }
+                Ok(Self {
+                    key: Key::from_str(&s).map_err(de::Error::custom)?,
+                    shift: false,
+                })
+            }
             StringOrNum::Num(num) => Ok(Self {
                 key: Key::ScanCode(num),
                 shift: false,
@@ -188,8 +161,8 @@ impl<'de> Deserialize<'de> for ModifiedKey {
                 for ty in mod_ {
                     modifiers |= match ty {
                         ModifierType::Alt => ModifiersState::ALT,
-                        ModifierType::Ctrl => ModifiersState::CTRL,
-                        ModifierType::Os => ModifiersState::LOGO,
+                        ModifierType::Ctrl => ModifiersState::CONTROL,
+                        ModifierType::Os => ModifiersState::SUPER,
                         ModifierType::Shift => ModifiersState::SHIFT,
                     };
                 }

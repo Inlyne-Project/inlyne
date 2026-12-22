@@ -62,10 +62,9 @@ use crate::text::TextBoxMeasure;
 use anyhow::Context;
 use clap::Parser;
 use taffy::TaffyTree;
-use winit::event::{
-    ElementState, Event, KeyboardInput, ModifiersState, MouseButton, MouseScrollDelta, WindowEvent,
-};
+use winit::event::{ElementState, Event, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ControlFlow, EventLoop, EventLoopBuilder};
+use winit::keyboard::ModifiersState;
 use winit::window::{CursorIcon, Window, WindowBuilder};
 
 pub enum InlyneEvent {
@@ -158,7 +157,24 @@ impl Inlyne {
 
         let file_path = opts.history.get_path().to_owned();
 
-        let event_loop = EventLoopBuilder::<InlyneEvent>::with_user_event().build();
+        let mut builder = EventLoopBuilder::<InlyneEvent>::with_user_event();
+        // winit 0.29 no longer reads the backend override itself.
+        #[cfg(all(
+            feature = "x11",
+            feature = "wayland",
+            not(any(target_os = "macos", windows))
+        ))]
+        if let Ok(backend) = std::env::var("WINIT_UNIX_BACKEND") {
+            use winit::platform::{
+                wayland::EventLoopBuilderExtWayland, x11::EventLoopBuilderExtX11,
+            };
+            match backend.as_str() {
+                "x11" => builder.with_x11(),
+                "wayland" => builder.with_wayland(),
+                _ => anyhow::bail!("Unknown WINIT_UNIX_BACKEND: {backend}"),
+            };
+        }
+        let event_loop = builder.build()?;
 
         let window = {
             let mut wb = WindowBuilder::new().with_title(utils::format_title(&file_path));
@@ -274,7 +290,7 @@ impl Inlyne {
         self.renderer.set_scroll_y(0.0);
     }
 
-    pub fn run(mut self) {
+    pub fn run(mut self) -> anyhow::Result<()> {
         let mut pending_resize = None;
         let mut scrollbar_held = None;
         let mut mouse_down = false;
@@ -286,9 +302,8 @@ impl Inlyne {
         // SAFETY: Since this takes a pointer to the winit event loop, it MUST be dropped first,
         // which is done by `move` into event loop.
         let mut clipboard = unsafe { clipboard::Clipboard::new(event_loop.raw_display_handle()) };
-        event_loop.run(move |event, _, control_flow| {
-            *control_flow = ControlFlow::Wait;
-
+        event_loop.set_control_flow(ControlFlow::Wait);
+        event_loop.run(move |event, event_loop| {
             match event {
                 Event::UserEvent(inlyne_event) => match inlyne_event {
                     InlyneEvent::LoadedImage(src, image_data) => {
@@ -318,7 +333,10 @@ impl Inlyne {
                         self.window.request_redraw()
                     }
                 },
-                Event::RedrawRequested(_) => {
+                Event::WindowEvent {
+                    event: WindowEvent::RedrawRequested,
+                    ..
+                } => {
                     let redraw_start = Instant::now();
                     Self::position_queued_elements(
                         &self.element_queue,
@@ -338,7 +356,7 @@ impl Inlyne {
                 }
                 Event::WindowEvent { event, .. } => match event {
                     WindowEvent::Resized(size) => pending_resize = Some(size),
-                    WindowEvent::CloseRequested => *control_flow = ControlFlow::Exit,
+                    WindowEvent::CloseRequested => event_loop.exit(),
                     WindowEvent::MouseWheel { delta, .. } => match delta {
                         MouseScrollDelta::PixelDelta(pos) => {
                             Self::scroll_pixels(&mut self.renderer, &self.window, pos.y as f32)
@@ -370,7 +388,7 @@ impl Inlyne {
                                     CursorIcon::Default
                                 }
                                 Hoverable::Text(Text { link: None, .. }) => CursorIcon::Text,
-                                _some_link => CursorIcon::Hand,
+                                _some_link => CursorIcon::Pointer,
                             }
                         } else {
                             CursorIcon::Default
@@ -465,7 +483,7 @@ impl Inlyne {
                                         if  path.extension().is_some_and(|ext| ext == "md")
                                             && !path.to_str().is_some_and(|s| s.starts_with("http")) {
                                             // Open them in a new window, akin to what a browser does
-                                            if modifiers.shift() {
+                                            if modifiers.shift_key() {
                                                 std::thread::spawn(move || {
                                                     Command::new(
                                                         std::env::current_exe()
@@ -537,18 +555,12 @@ impl Inlyne {
                             mouse_down = false;
                         }
                     },
-                    WindowEvent::ModifiersChanged(new_state) => modifiers = new_state,
-                    WindowEvent::KeyboardInput {
-                        input:
-                            KeyboardInput {
-                                state: ElementState::Pressed,
-                                virtual_keycode,
-                                scancode,
-                                ..
-                            },
-                        ..
-                    } => {
-                        let key = Key::new(virtual_keycode, scancode);
+                    WindowEvent::ModifiersChanged(new_state) => modifiers = new_state.state(),
+                    WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                        let Some(key) = Key::from_input(event.logical_key.as_ref(), event.physical_key)
+                        else {
+                            return;
+                        };
                         let modified_key = ModifiedKey(key, modifiers);
                         if let Some(action) = self.keycombos.munch(modified_key) {
                             match action {
@@ -605,7 +617,7 @@ impl Inlyne {
                                 }
                                 Action::Copy => clipboard
                                     .set_contents(self.selection.text.trim().to_owned()),
-                                Action::Quit => *control_flow = ControlFlow::Exit,
+                                Action::Quit => event_loop.exit(),
                                 Action::History(hist_dir) => {
                                     let changed_path = match hist_dir {
                                         HistDirection::Next => self.opts.history.next(),
@@ -634,9 +646,9 @@ impl Inlyne {
                     }
                     _ => {}
                 },
-                Event::MainEventsCleared => {
+                Event::AboutToWait => {
                     // We lazily store the size and only reposition elements and request a redraw when
-                    // we receive a `MainEventsCleared`.  This prevents us from clogging up the queue
+                    // we receive an `AboutToWait`.  This prevents us from clogging up the queue
                     // with a bunch of costly resizes. (https://github.com/Inlyne-Project/inlyne/issues/25)
                     if let Some(size) = pending_resize.take() {
                         if size.width > 0 && size.height > 0 {
@@ -664,7 +676,8 @@ impl Inlyne {
                 }
                 _ => {}
             }
-        });
+        })?;
+        Ok(())
     }
 
     fn scroll_lines(
@@ -803,7 +816,7 @@ fn main() -> anyhow::Result<()> {
             }
 
             let inlyne = Inlyne::new(opts)?;
-            inlyne.run();
+            inlyne.run()?;
         }
         Commands::Config(ConfigCmd::Open) => {
             let config_path = dirs::config_dir()

@@ -1,9 +1,9 @@
 use super::action::{Action, VertDirection};
-use super::{KeyCombos, Keybindings, ModifiedKey};
+use super::{Key, KeyCombos, Keybindings, ModifiedKey};
 use crate::opts::Config;
 use crate::test_utils::log;
 
-use winit::event::{ModifiersState, VirtualKeyCode as VirtKey};
+use winit::keyboard::{ModifiersState, NamedKey};
 
 #[test]
 fn sanity() {
@@ -23,15 +23,15 @@ base = [
     let Config { keybindings, .. } = Config::load_from_str(config).unwrap();
     let mut key_combos = KeyCombos::new(keybindings).unwrap();
 
-    let g: ModifiedKey = VirtKey::G.into();
-    let l_shift = VirtKey::LShift.into();
+    let g: ModifiedKey = Key::Character('g').into();
+    let shift = Key::Named(NamedKey::Shift).into();
     let cap_g = ModifiedKey(g.0, ModifiersState::SHIFT);
-    let j = VirtKey::J.into();
+    let j = Key::Character('j').into();
 
     let test_vectors = [
         // Invalid combo 'gG' where the key that broke us out is a singlekey combo
         (g, None),
-        (l_shift, None),
+        (shift, None),
         (cap_g, Some(Action::ToEdge(VertDirection::Down))),
         // Valid combo 'gg' that shares a branch with 'gj'
         (g, None),
@@ -92,4 +92,33 @@ fn defaults() {
 
     let internal_defaults = Keybindings(super::defaults::defaults());
     assert_eq!(config_defaults, internal_defaults);
+}
+
+/// The same shifted shortcut works on both QWERTY and QWERTZ layouts.
+#[test]
+fn shifted_combo_follows_keyboard_layout() {
+    use winit::keyboard::{Key as LogicalKey, KeyCode};
+
+    let config = Config::load_from_str(r#"keybindings.base = [["Copy", ["g", "Z"]]]"#)
+        .expect("valid shifted shortcut");
+    let mut combos = KeyCombos::new(config.keybindings).expect("unambiguous shortcut");
+    let g = Key::from_input(LogicalKey::Character("g"), KeyCode::KeyG.into()).expect("G key");
+    let shift = Key::from_input(
+        LogicalKey::Named(NamedKey::Shift),
+        KeyCode::ShiftLeft.into(),
+    )
+    .expect("Shift key");
+
+    for position in [KeyCode::KeyZ, KeyCode::KeyY] {
+        let z = Key::from_input(LogicalKey::Character("Z"), position.into()).expect("Z key");
+        assert_eq!(combos.munch(g.into()), None);
+        assert_eq!(
+            combos.munch(ModifiedKey(shift, ModifiersState::SHIFT)),
+            None
+        );
+        assert_eq!(
+            combos.munch(ModifiedKey(z, ModifiersState::SHIFT)),
+            Some(Action::Copy)
+        );
+    }
 }
