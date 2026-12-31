@@ -168,10 +168,27 @@ impl TextBox {
         let mut lines = Vec::new();
         let mut sections = Vec::new();
         for (i, text) in self.texts.iter().enumerate() {
-            sections.append(&mut text.section_keys(i));
-            if text.text.ends_with('\n') {
-                lines.push(sections.clone());
-                sections.clear();
+            if self.is_code_block {
+                sections.append(&mut text.section_keys(i));
+                if text.text.ends_with('\n') {
+                    lines.push(sections.clone());
+                    sections.clear();
+                }
+            } else {
+                sections.append(&mut text.soft_break_section_keys(i));
+                if text.text.ends_with('\n') {
+                    if let Some(next) = self.texts.get(i + 1) {
+                        let prev_ends_ws = sections
+                            .last()
+                            .and_then(|s| s.content.chars().last())
+                            .is_some_and(char::is_whitespace);
+                        let next_starts_ws =
+                            next.text.chars().next().is_some_and(char::is_whitespace);
+                        if !prev_ends_ws && !next_starts_ws {
+                            sections.push(text.space_section_key(i));
+                        }
+                    }
+                }
             }
         }
         if !sections.is_empty() {
@@ -662,7 +679,7 @@ impl Text {
         }
     }
 
-    pub fn section_keys(&self, index: usize) -> Vec<SectionKey<'_>> {
+    fn section_style(&self) -> (Font<'_>, Color) {
         let color = self.color();
         let color = Color::rgba(
             (color[0] * 255.) as u8,
@@ -675,6 +692,21 @@ impl Text {
             weight: self.weight(),
             style: self.style(),
         };
+        (font, color)
+    }
+
+    fn space_section_key(&self, index: usize) -> SectionKey<'_> {
+        let (font, color) = self.section_style();
+        SectionKey {
+            content: " ",
+            font,
+            color,
+            index,
+        }
+    }
+
+    pub fn section_keys(&self, index: usize) -> Vec<SectionKey<'_>> {
+        let (font, color) = self.section_style();
         self.text
             .lines()
             .map(|line| SectionKey {
@@ -684,6 +716,37 @@ impl Text {
                 index,
             })
             .collect()
+    }
+
+    fn soft_break_section_keys(&self, index: usize) -> Vec<SectionKey<'_>> {
+        let (font, color) = self.section_style();
+        let mut sections = Vec::new();
+        for (line_idx, line) in self.text.lines().enumerate() {
+            if line_idx > 0 {
+                let prev_ends_ws = sections
+                    .last()
+                    .and_then(|s: &SectionKey<'_>| s.content.chars().last())
+                    .is_some_and(char::is_whitespace);
+                let next_starts_ws = line.chars().next().is_some_and(char::is_whitespace);
+                if !prev_ends_ws && !next_starts_ws {
+                    sections.push(SectionKey {
+                        content: " ",
+                        font,
+                        color,
+                        index,
+                    });
+                }
+            }
+            if !line.is_empty() {
+                sections.push(SectionKey {
+                    content: line,
+                    font,
+                    color,
+                    index,
+                });
+            }
+        }
+        sections
     }
 }
 
@@ -796,4 +859,82 @@ pub struct TextSystem {
     pub text_atlas: glyphon::TextAtlas,
     pub text_cache: Arc<Mutex<TextCache>>,
     pub swash_cache: SwashCache,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rendered_lines(text_box: &TextBox) -> Vec<String> {
+        text_box
+            .key((1000.0, 1000.0), 1.0)
+            .lines
+            .into_iter()
+            .map(|line| line.into_iter().map(|s| s.content).collect::<String>())
+            .collect()
+    }
+
+    #[test]
+    fn soft_line_breaks_render_as_spaces() {
+        let black = [0.0, 0.0, 0.0, 1.0];
+
+        // Plain paragraph with soft break
+        let plain = TextBox::new(
+            vec![Text::new("alpha bravo\ncharlie delta".to_string(), 1.0, black)],
+            1.0,
+        );
+        assert_eq!(rendered_lines(&plain), vec!["alpha bravo charlie delta"]);
+
+        // Blockquote with inline formatting before soft break
+        let mut quoted = TextBox::new(
+            vec![
+                Text::new("alpha".to_string(), 1.0, black).make_bold(true),
+                Text::new(" bravo\ncharlie delta".to_string(), 1.0, black),
+            ],
+            1.0,
+        );
+        quoted.set_quote_block(1);
+        assert_eq!(rendered_lines(&quoted), vec!["alpha bravo charlie delta"]);
+
+        // Soft break at node boundary before inline formatting
+        let trailing_nl = TextBox::new(
+            vec![
+                Text::new("alpha\n".to_string(), 1.0, black),
+                Text::new("bravo".to_string(), 1.0, black).make_bold(true),
+            ],
+            1.0,
+        );
+        assert_eq!(rendered_lines(&trailing_nl), vec!["alpha bravo"]);
+
+        // Soft break at node boundary after inline formatting
+        let leading_nl = TextBox::new(
+            vec![
+                Text::new("alpha".to_string(), 1.0, black).make_bold(true),
+                Text::new("\nbravo".to_string(), 1.0, black),
+            ],
+            1.0,
+        );
+        assert_eq!(rendered_lines(&leading_nl), vec!["alpha bravo"]);
+
+        // Trailing space before soft break does not double-space
+        let spaced = TextBox::new(
+            vec![Text::new("alpha \ncharlie".to_string(), 1.0, black)],
+            1.0,
+        );
+        assert_eq!(rendered_lines(&spaced), vec!["alpha charlie"]);
+    }
+
+    #[test]
+    fn code_block_preserves_line_breaks() {
+        let black = [0.0, 0.0, 0.0, 1.0];
+        let mut code = TextBox::new(
+            vec![
+                Text::new("let a = 1;\n".to_string(), 1.0, black),
+                Text::new("let b = 2;\n".to_string(), 1.0, black),
+            ],
+            1.0,
+        );
+        code.set_code_block(true);
+        assert_eq!(rendered_lines(&code), vec!["let a = 1;", "let b = 2;"]);
+    }
 }
